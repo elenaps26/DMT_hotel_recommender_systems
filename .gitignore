@@ -1,0 +1,14 @@
+# Data files (often too large)
+datasets/*.csv
+
+# Python cache
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# IDE
+.vscode/
+.DS_Store
+
+# Plots
+plots/*.png
