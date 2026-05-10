@@ -57,7 +57,14 @@ def data_validation(train, test, savefig):
         invalid = ~series.isin(valid_set)
         n_invalid = invalid.sum()
         if n_invalid > 0:
-            bad_vals = series[invalid].unique()[:10]
+            def _format_value(x):
+                if isinstance(x, (float, np.floating)) and float(x).is_integer():
+                    return int(x)
+                return x
+            bad_vals = [
+                _format_value(x)
+                for x in series[invalid].unique()[:10]
+            ]
             msg = (f"  ⚠️  [{label}] {col}: {n_invalid:,} invalid values. "
                 f"Examples: {bad_vals}")
             print(msg)

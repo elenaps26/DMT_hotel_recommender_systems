@@ -829,13 +829,23 @@ axes = axes.flatten()
 for i, col in enumerate(compare_cols[:8]):
     ax = axes[i]
     # Use overlapping histograms
+    train_data = train[col].dropna()
+    test_data = test[col].dropna()
+    print(f"  Plotting {col}: train has {len(train_data):,} values, test has {len(test_data):,} values")
     bins = np.histogram_bin_edges(
-        pd.concat([train[col].dropna(), test[col].dropna()]), bins=40
+        pd.concat([train_data, test_data]), bins=40
+    ) if len(train_data) > 0 and len(test_data) > 0 else np.histogram_bin_edges(
+        pd.concat([train_data, test_data]) if len(train_data) > 0 or len(test_data) > 0 else pd.Series([0, 1]), bins=40
     )
-    ax.hist(train[col].dropna(), bins=bins, alpha=0.5, density=True,
-            color="#4C72B0", label="train")
-    ax.hist(test[col].dropna(), bins=bins, alpha=0.5, density=True,
-            color="#DD8452", label="test")
+    # Plot test as step line (more visible), train as filled bars
+    # seems like distribution is exactly the same
+    if len(test_data) > 0:
+        ax.hist(test_data, bins=bins, alpha=0.7, density=True,
+                color="#DD8452", label="test", histtype='step', linewidth=2)
+    if len(train_data) > 0:
+        ax.hist(train_data, bins=bins, alpha=0.5, density=True,
+                color="#4C72B0", label="train")
+    print(f"    Plotted {col}: test {'yes' if len(test_data) > 0 else 'no'}, train {'yes' if len(train_data) > 0 else 'no'}")
     ax.set_title(col, fontsize=10)
     ax.legend(fontsize=8)
 
@@ -864,7 +874,7 @@ TAKEAWAY:
   • If price distributions differ, relative-within-search features
     are even more important (they're invariant to global price shifts).
 """)
-
+# very small distribution shift, you don't even see it on the plots
 
 ###############################################################################
 # 15. SUMMARY OF KEY FINDINGS & FEATURE ENGINEERING ROADMAP
