@@ -42,6 +42,28 @@ import pandas as pd
 
 warnings.filterwarnings("ignore")
 
+# ============================================================================
+# 3.0 MEMORY OPTIMIZATION
+# ============================================================================
+
+def reduce_mem_usage(df):
+    """Iterate through columns and downcast types to save memory."""
+    start_mem = df.memory_usage().sum() / 1024**2
+    for col in df.columns:
+        col_type = df[col].dtype
+        if col_type == object or pd.api.types.is_categorical_dtype(col_type):
+            continue
+        
+        # Downcast floats
+        if 'float' in str(col_type):
+            df[col] = pd.to_numeric(df[col], downcast='float')
+        # Downcast ints (if no NaNs, otherwise Int8/Int16 nullable)
+        elif 'int' in str(col_type) and df[col].isnull().sum() == 0:
+            df[col] = pd.to_numeric(df[col], downcast='integer')
+            
+    end_mem = df.memory_usage().sum() / 1024**2
+    print(f"  Mem usage decreased to {end_mem:.2f} MB")
+    return df
 
 # ============================================================================
 # 3.4 TARGET VARIABLE CONSTRUCTION
@@ -100,21 +122,27 @@ def add_search_relative_features(df):
         return df
     
     df = df.copy()
+
+    # Clip extreme outlier prices (more than 5000 per night) before math
+    if "price_usd" in df.columns:
+        df["price_usd_clipped"] = df["price_usd"].clip(upper=5000)
+        df["price_usd_log"] = np.log1p(df["price_usd_clipped"])
+    
     search_group = df.groupby("srch_id")
     
-    # Price features
-    if "price_usd" in df.columns:
-        df["search_price_mean"] = search_group["price_usd"].transform("mean")
-        df["search_price_min"] = search_group["price_usd"].transform("min")
-        df["search_price_max"] = search_group["price_usd"].transform("max")
-        df["search_price_std"] = search_group["price_usd"].transform("std").fillna(0)
+    # Price features (using clipped prices)
+    if "price_usd_clipped" in df.columns:
+        df["search_price_mean"] = search_group["price_usd_clipped"].transform("mean")
+        df["search_price_min"] = search_group["price_usd_clipped"].transform("min")
+        df["search_price_max"] = search_group["price_usd_clipped"].transform("max")
+        df["search_price_std"] = search_group["price_usd_clipped"].transform("std").fillna(0)
         
-        df["price_diff_from_mean"] = df["price_usd"] - df["search_price_mean"]
-        df["price_pct_of_mean"] = df["price_usd"] / (df["search_price_mean"] + 1e-6)
-        df["price_rank_asc"] = search_group["price_usd"].rank(
+        df["price_diff_from_mean"] = df["price_usd_clipped"] - df["search_price_mean"]
+        df["price_pct_of_mean"] = df["price_usd_clipped"] / (df["search_price_mean"] + 1e-6)
+        df["price_rank_asc"] = search_group["price_usd_clipped"].rank(
             method="dense", ascending=True
         ).astype("Int16")
-        df["price_rank_desc"] = search_group["price_usd"].rank(
+        df["price_rank_desc"] = search_group["price_usd_clipped"].rank(
             method="dense", ascending=False
         ).astype("Int16")
         df["is_cheapest_in_search"] = (df["price_rank_asc"] == 1).astype("int8")
@@ -169,22 +197,22 @@ def add_interaction_features(df):
     df = df.copy()
     
     # Value for money: star rating / price (quality-adjusted)
-    if "price_usd" in df.columns and "prop_starrating" in df.columns:
+    if "price_usd_clipped" in df.columns and "prop_starrating" in df.columns:
         df["value_for_money"] = df["prop_starrating"] / (
-            df["price_usd"].clip(lower=10) + 1e-6
+            df["price_usd_clipped"].clip(lower=10) + 1e-6
         )
     
     # Star × price (absolute interaction)
-    if "price_usd" in df.columns and "prop_starrating" in df.columns:
-        df["star_price_interaction"] = df["prop_starrating"] * np.log1p(df["price_usd"])
+    if "price_usd_clipped" in df.columns and "prop_starrating" in df.columns:
+        df["star_price_interaction"] = df["prop_starrating"] * np.log1p(df["price_usd_clipped"])
     
     # Star × review (quality consistency)
     if "prop_starrating" in df.columns and "prop_review_score" in df.columns:
         df["star_review_interaction"] = df["prop_starrating"] * df["prop_review_score"]
     
     # Total cost proxy: price × length of stay
-    if "price_usd" in df.columns and "srch_length_of_stay" in df.columns:
-        df["total_cost_proxy"] = df["price_usd"] * df["srch_length_of_stay"]
+    if "price_usd_clipped" in df.columns and "srch_length_of_stay" in df.columns:
+        df["total_cost_proxy"] = df["price_usd_clipped"] * df["srch_length_of_stay"]
     
     # Party size: adults + children
     if "srch_adults_count" in df.columns and "srch_children_count" in df.columns:
@@ -200,9 +228,9 @@ def add_interaction_features(df):
         )
     
     # Location × price (desirable area premium)
-    if "prop_location_score1" in df.columns and "price_usd" in df.columns:
+    if "prop_location_score1" in df.columns and "price_usd_clipped" in df.columns:
         df["location_price_interaction"] = (
-            df["prop_location_score1"] / (df["price_usd"].clip(lower=10) + 1e-6)
+            df["prop_location_score1"] / (df["price_usd_clipped"].clip(lower=10) + 1e-6)
         )
     
     return df
@@ -320,6 +348,25 @@ def add_missing_indicators_and_impute(df):
     return df
 
 
+def add_visitor_history_features(df):
+    """
+    Create features comparing hotel offers to the visitor's historical preferences.
+    """
+    df = df.copy()
+
+    if "prop_starrating" in df.columns and "visitor_hist_starrating" in df.columns:
+        hist_star = df["visitor_hist_starrating"].replace(-1, np.nan)
+        df["star_diff_vs_history"] = df["prop_starrating"] - hist_star.fillna(df["prop_starrating"])
+        df["star_vs_history_ratio"] = df["prop_starrating"] / (hist_star.fillna(df["prop_starrating"]) + 1e-6)
+
+    if "price_usd" in df.columns and "visitor_hist_adr_usd" in df.columns:
+        hist_price = df["visitor_hist_adr_usd"].replace(-1, np.nan)
+        df["price_diff_vs_history"] = df["price_usd"] - hist_price.fillna(df["price_usd"])
+        df["price_vs_history_ratio"] = df["price_usd"] / (hist_price.fillna(df["price_usd"]) + 1e-6)
+
+    return df
+
+
 # ============================================================================
 # 3.1 POSITION BIAS HANDLING
 # ============================================================================
@@ -375,56 +422,45 @@ def add_position_bias_features(df, train_df=None):
 # 3.2 HISTORICAL PROPERTY & DESTINATION AGGREGATES
 # ============================================================================
 
-def add_historical_aggregates(df, train_df=None):
+def add_historical_aggregates_smoothed(df, train_df=None):
     """
-    Compute historical booking/click rates per property and destination.
-    
-    IMPORTANT: Aggregates are computed ONLY on train data and applied to both
-    train and test to avoid leakage.
-    
-    Args:
-        df: DataFrame to augment (train or test)
-        train_df: Training data for computing aggregates (avoid leakage)
+    Compute historical booking rates with Laplace Smoothing to prevent overfitting 
+    on properties/destinations with very few searches.
     """
     df = df.copy()
     source_df = train_df if train_df is not None else df
+    C = 15  # Smoothing constant (pseudo-observations)
     
-    # Property-level aggregates
-    if "prop_id" in df.columns and "booking_bool" in source_df.columns:
-        prop_stats = source_df.groupby("prop_id").agg(
-            prop_n_searches=("srch_id", "size"),
-            prop_booking_rate=("booking_bool", "mean"),
-            prop_click_rate=("click_bool", "mean"),
-        ).reset_index()
-        
-        df = df.merge(prop_stats, on="prop_id", how="left")
-        
-        # Impute with global means for unseen properties
-        global_booking_rate = source_df["booking_bool"].mean()
+    if "booking_bool" in source_df.columns:
+        global_book_rate = source_df["booking_bool"].mean()
         global_click_rate = source_df["click_bool"].mean()
         
-        df["prop_n_searches"].fillna(0, inplace=True)
-        df["prop_booking_rate"].fillna(global_booking_rate, inplace=True)
-        df["prop_click_rate"].fillna(global_click_rate, inplace=True)
-    
-    # Destination-level aggregates
-    if "srch_destination_id" in df.columns and "booking_bool" in source_df.columns:
-        dest_stats = source_df.groupby("srch_destination_id").agg(
-            dest_n_searches=("srch_id", "size"),
-            dest_booking_rate=("booking_bool", "mean"),
-            dest_click_rate=("click_bool", "mean"),
-        ).reset_index()
-        
-        df = df.merge(dest_stats, on="srch_destination_id", how="left")
-        
-        # Impute with global means
-        global_booking_rate = source_df["booking_bool"].mean()
-        global_click_rate = source_df["click_bool"].mean()
-        
-        df["dest_n_searches"].fillna(0, inplace=True)
-        df["dest_booking_rate"].fillna(global_booking_rate, inplace=True)
-        df["dest_click_rate"].fillna(global_click_rate, inplace=True)
-    
+        # Property Smooth Rates
+        if "prop_id" in df.columns:
+            prop_stats = source_df.groupby("prop_id").agg(
+                searches=("srch_id", "size"),
+                bookings=("booking_bool", "sum"),
+                clicks=("click_bool", "sum")
+            ).reset_index()
+            
+            prop_stats["prop_booking_rate_smooth"] = (prop_stats["bookings"] + C * global_book_rate) / (prop_stats["searches"] + C)
+            prop_stats["prop_click_rate_smooth"] = (prop_stats["clicks"] + C * global_click_rate) / (prop_stats["searches"] + C)
+            
+            df = df.merge(prop_stats[["prop_id", "prop_booking_rate_smooth", "prop_click_rate_smooth"]], on="prop_id", how="left")
+            df["prop_booking_rate_smooth"].fillna(global_book_rate, inplace=True)
+            df["prop_click_rate_smooth"].fillna(global_click_rate, inplace=True)
+            
+        # Destination Smooth Rates
+        if "srch_destination_id" in df.columns:
+            dest_stats = source_df.groupby("srch_destination_id").agg(
+                searches=("srch_id", "size"),
+                bookings=("booking_bool", "sum")
+            ).reset_index()
+            
+            dest_stats["dest_booking_rate_smooth"] = (dest_stats["bookings"] + C * global_book_rate) / (dest_stats["searches"] + C)
+            df = df.merge(dest_stats[["srch_destination_id", "dest_booking_rate_smooth"]], on="srch_destination_id", how="left")
+            df["dest_booking_rate_smooth"].fillna(global_book_rate, inplace=True)
+            
     return df
 
 
@@ -470,8 +506,9 @@ def build_phase3_features(train_df, test_df=None):
         ("Date features", add_date_features),
         ("Within-search relatives", add_search_relative_features),
         ("Interaction features", add_interaction_features),
-        ("Competitor aggregates", add_competitor_aggregates),
         ("Missing indicators", add_missing_indicators_and_impute),
+        ("Visitor history features", add_visitor_history_features),
+        ("Competitor aggregates", add_competitor_aggregates),
     ]:
         train = step_func(train)
         if test is not None:
@@ -485,11 +522,17 @@ def build_phase3_features(train_df, test_df=None):
     print(f"  ✓ Position bias features")
     
     # ── Historical aggregates (compute on train, apply to both) ─────────
-    train = add_historical_aggregates(train, train_df=train_df)
+    train = add_historical_aggregates_smoothed(train, train_df=train_df)
     if test is not None:
-        test = add_historical_aggregates(test, train_df=train_df)
+        test = add_historical_aggregates_smoothed(test, train_df=train_df)
     print(f"  ✓ Historical aggregates (property & destination)")
     
+    # ── Memory Optimization ──────────────────────────────────────────────
+    print(f"\n--- Optimizing Memory ---")
+    train = reduce_mem_usage(train)
+    if test is not None:
+        test = reduce_mem_usage(test)
+
     # ── Summary ──────────────────────────────────────────────────────────
     n_new_features_train = len(train.columns) - len(train_df.columns)
     
@@ -569,6 +612,10 @@ def train_val_split(df, split_ratio=0.8, split_by="temporal"):
         raise ValueError(f"Cannot split: split_by={split_by}, has search_date={('search_date' in df.columns)}")
     
     print(f"\n  ✓ Entire searches kept together (no search-level leakage)")
+    
+    # Sort contiguously for LightGBM LambdaMART
+    train_split = train_split.sort_values(by=["srch_id"]).reset_index(drop=True)
+    val_split = val_split.sort_values(by=["srch_id"]).reset_index(drop=True)
     
     return train_split, val_split
 
