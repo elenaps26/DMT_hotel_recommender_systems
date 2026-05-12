@@ -232,7 +232,52 @@ def add_interaction_features(df):
         df["location_price_interaction"] = (
             df["prop_location_score1"] / (df["price_usd_clipped"].clip(lower=10) + 1e-6)
         )
-    
+
+    # Historical price features
+    if "prop_log_historical_price" in df.columns and "price_usd" in df.columns:
+        # Flag hotels not sold in the last trading period (log_hist_price == 0)
+        df["is_new_listing"] = (df["prop_log_historical_price"] == 0).astype("int8")
+        # Deal ratio only where historical price is available
+        hist_price_usd = np.where(
+            df["prop_log_historical_price"] > 0,
+            np.exp(df["prop_log_historical_price"]),
+            np.nan,
+        )
+        df["price_vs_historical_ratio"] = df["price_usd"] / np.where(
+            hist_price_usd > 0, hist_price_usd, np.nan
+        )
+        # Log of ratio: symmetrises the distribution around 0 (deal=negative, premium=positive)
+        df["log_price_vs_historical"] = np.log(df["price_vs_historical_ratio"].clip(lower=1e-3))
+
+    return df
+
+
+# ============================================================================
+# 3.2 MARKET & COUNTRY FEATURES
+# ============================================================================
+
+def add_market_features(df):
+    """
+    Add features derived from site_id, visitor country, and hotel country.
+
+    These capture market-level effects (different Expedia sites have very
+    different booking behaviours) and domestic-vs-international travel, which
+    is a strong predictor of booking probability.
+    """
+    df = df.copy()
+
+    # Domestic travel: visitor country == hotel country
+    if "visitor_location_country_id" in df.columns and "prop_country_id" in df.columns:
+        df["is_domestic"] = (
+            df["visitor_location_country_id"] == df["prop_country_id"]
+        ).astype("int8")
+
+    # Log of distance (heavy-tailed; log reduces gradient noise for tree models)
+    if "orig_destination_distance" in df.columns:
+        df["log_orig_destination_distance"] = np.log1p(
+            df["orig_destination_distance"].clip(lower=0)
+        )
+
     return df
 
 
@@ -504,6 +549,7 @@ def build_phase3_features(train_df, test_df=None):
     
     for step_name, step_func in [
         ("Date features", add_date_features),
+        ("Market & country features", add_market_features),
         ("Within-search relatives", add_search_relative_features),
         ("Interaction features", add_interaction_features),
         ("Missing indicators", add_missing_indicators_and_impute),
