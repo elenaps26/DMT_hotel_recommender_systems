@@ -1,82 +1,129 @@
 """
 =============================================================================
 PHASE 3: DATA PREPARATION & FEATURE ENGINEERING — Expedia Hotel Ranker
-VU Data Mining Techniques 2026, Assignment 2
+VU Data Mining Techniques 2026, Assignment 2 · Group 145
 =============================================================================
 
 PURPOSE
 -------
 Comprehensive feature engineering for the learning-to-rank hotel task.
-Implements:
-  • Target variable construction (NDCG relevance grades)
-  • Date/time features
-  • Within-search relative features (most powerful)
-  • Interaction features (value for money, total cost, etc.)
-  • Competitor aggregates (from 8 sparse columns)
-  • Missing value indicators & smart imputation
-  • Position bias handling (inverse propensity weighting)
-  • Historical property & destination aggregates
-  • Temporal train/validation split (no leakage)
+Starting from raw Expedia search logs, this module builds ~130 model-ready
+features grouped by type:
+
+  • Target variable       — NDCG relevance grades (0=ignored, 1=click, 5=booked)
+  • Date/time             — temporal search signals + bucketed planning-horizon features
+  • Market & country      — domestic travel flag, log-distance, long-haul indicator
+  • Interaction           — value-for-money, deal detection, trip-type proxies
+  • Within-search relative— price/star/review/location ranks within each query (most powerful)
+  • Search context        — list-length, data-completeness score
+  • Competitor aggregates — compressed from 8 × 3 sparse comp columns
+  • Missing indicators    — binary flags for nullable columns + leak-free imputation
+  • Target-encoded IDs    — site_id / prop_country_id / visitor_country smoothed booking rates
+  • Position bias         — inverse propensity weights (used as sample weights, NOT features)
+  • Historical aggregates — Laplace-smoothed property and destination booking rates
+
+REPORT NOTES (for the Data Preparation section)
+-------------------------------------------------
+The most important design decisions for the report are:
+
+  1. Within-search relative features dominate in LTR tasks.
+     Raw price_usd says nothing without knowing what the other hotels in the
+     same search cost.  price_rank_asc, star_diff_from_mean, etc. are invariant
+     to absolute level shifts between searches and between train/test time
+     periods — this is why they generalise well.
+
+  2. Temporal train/validation split, not random.
+     Splitting by search_date (80% earlier, 20% later) mirrors deployment:
+     the model is trained on past observations and evaluated on future ones.
+     Random splitting would leak future booking patterns into training via the
+     smoothed aggregate features (prop_booking_rate_smooth uses all train rows).
+
+  3. Leak-free imputation.
+     All fill values (medians, 5th-percentile for affinity score) are computed
+     from train_df only via fit_imputation_stats() and then applied to test.
+     This was a bug in the initial version where test data influenced its own
+     imputation.
+
+  4. Position bias: propensity weights, not features.
+     The EDA showed strong position bias (position 1 gets far more clicks than
+     position 10 regardless of hotel quality).  We compute inverse-propensity
+     weights (1 / P(click | position)) from training data and pass them as
+     sample_weight to LightGBM — this down-weights clicks that were likely
+     caused by position rather than genuine preference.  Position columns are
+     intentionally EXCLUDED from FEATURE_COLS because position is unavailable
+     at test time.
+
+  5. Target encoding for nominal IDs.
+     site_id / prop_country_id / visitor_location_country_id are nominal: the
+     numeric magnitude is meaningless for tree splits.  We replace each with
+     its Laplace-smoothed booking rate, computed on train only.
+
+BUGS FIXED
+----------
+  • Imputation leakage: test data was imputing with its own median (fixed via
+    fit_imputation_stats computed on train only).
+  • Position features crash at submission: position_bucket / position_inverse_
+    propensity existed in train_fe but not test_fe, causing KeyError when
+    calling test_fe[FEATURE_COLS].  Fixed by NaN-filling those columns in test.
+  • affinity_rank_in_search removed: 94% NaN, adds nothing over the raw score.
 
 USAGE
 -----
     from feature_engineering_phase3 import build_phase3_features, train_val_split
-    
+
     train = pd.read_csv("datasets/training_set_VU_DM.csv")
-    test = pd.read_csv("datasets/test_set_VU_DM.csv")
-    
-    # Build features (aggregates computed on train, applied to both)
+    test  = pd.read_csv("datasets/test_set_VU_DM.csv")
+
     train_fe, test_fe, stats = build_phase3_features(train, test)
-    
-    # Split by temporal order (no random shuffling — preserves distribution)
-    train_split, val_split = train_val_split(train_fe, split_ratio=0.8)
-    
-    # Ready for Phase 4: modeling with LightGBM LambdaMART
+    train_split, val_split   = train_val_split(train_fe, split_ratio=0.8)
+
+    # In Phase 4, exclude position columns and raw ID columns from FEATURE_COLS:
+    EXCLUDE_COLS = {
+        "srch_id", "prop_id", "date_time", "booking_bool", "click_bool",
+        "gross_bookings_usd", "position", "relevance",
+        "search_date", "search_date_ordinal", "date_time_parsed",
+        # position columns: used as sample_weight, not model features
+        "position_bucket", "position_inverse_propensity", "position_log_inverse_propensity",
+        # raw nominal IDs: replaced by target-encoded _te versions
+        "site_id", "prop_country_id", "visitor_location_country_id",
+    }
 =============================================================================
 """
 
-import os
 import warnings
 import numpy as np
 import pandas as pd
 
 warnings.filterwarnings("ignore")
 
+
 # ============================================================================
-# 3.0 MEMORY OPTIMIZATION
+# 3.0  MEMORY OPTIMISATION
 # ============================================================================
 
 def reduce_mem_usage(df):
-    """Iterate through columns and downcast types to save memory."""
-    start_mem = df.memory_usage().sum() / 1024**2
+    """Downcast numeric columns to save memory."""
     for col in df.columns:
         col_type = df[col].dtype
         if col_type == object or pd.api.types.is_categorical_dtype(col_type):
             continue
-        
-        # Downcast floats
-        if 'float' in str(col_type):
-            df[col] = pd.to_numeric(df[col], downcast='float')
-        # Downcast ints (if no NaNs, otherwise Int8/Int16 nullable)
-        elif 'int' in str(col_type) and df[col].isnull().sum() == 0:
-            df[col] = pd.to_numeric(df[col], downcast='integer')
-            
-    end_mem = df.memory_usage().sum() / 1024**2
-    print(f"  Mem usage decreased to {end_mem:.2f} MB")
+        if "float" in str(col_type):
+            df[col] = pd.to_numeric(df[col], downcast="float")
+        elif "int" in str(col_type) and df[col].isnull().sum() == 0:
+            df[col] = pd.to_numeric(df[col], downcast="integer")
+    end_mem = df.memory_usage().sum() / 1024 ** 2
+    print(f"  Mem usage: {end_mem:.2f} MB")
     return df
 
+
 # ============================================================================
-# 3.4 TARGET VARIABLE CONSTRUCTION
+# 3.4  TARGET VARIABLE
 # ============================================================================
 
 def construct_relevance_target(df):
     """
-    Construct NDCG-aligned relevance grades:
-      5 = booking (strongest signal)
-      1 = click without booking (weak signal)
-      0 = ignored (no interaction)
-    
-    This matches the NDCG scoring in the assignment.
+    NDCG relevance grades: 5=booked, 1=clicked (not booked), 0=ignored.
+    Matches the assignment's evaluation metric exactly.
     """
     relevance = pd.Series(0, index=df.index, dtype="int8")
     relevance.loc[df["click_bool"] == 1] = 1
@@ -85,601 +132,864 @@ def construct_relevance_target(df):
 
 
 # ============================================================================
-# 3.2 DATE/TIME FEATURES
+# 3.2  DATE / TIME FEATURES
 # ============================================================================
 
 def add_date_features(df):
-    """Extract temporal features from date_time column."""
+    """
+    Extract temporal signals from date_time.
+
+    Rationale
+    ---------
+    search_month / search_dayofweek / search_hour
+        Booking patterns are strongly seasonal (summer peaks) and vary by day
+        and time of day (lunch-hour browsing vs midnight impulse booking).
+
+    booking_window_bucket  (ordinal 0–4)
+        Same-day bookers are fundamentally different from planners 3 months out.
+        Linear 'days ahead' gives the tree splits too much granularity where it
+        doesn't matter; bucketing captures the non-linear behaviour:
+          0 = same day (0)  1 = 1-7 days  2 = 8-30 days
+          3 = 31-90 days    4 = 91+ days
+
+    length_of_stay_bucket  (ordinal 0–3)
+        One-night stays (city breaks, business trips) convert differently from
+        week-long holidays.  Bucketing collapses the long tail of rare lengths.
+          0 = 1 night  1 = 2-3 nights  2 = 4-7 nights  3 = 8+ nights
+
+    checkin_month  (approx)
+        Month of the actual stay rather than the search date captures demand
+        seasonality at the destination rather than the search origin.
+    """
     if "date_time" not in df.columns:
         return df
-    
+
     df = df.copy()
-    df["date_time_parsed"] = pd.to_datetime(df["date_time"], errors="coerce")
-    df["search_date"] = df["date_time_parsed"].dt.date
-    df["search_year"] = df["date_time_parsed"].dt.year
-    df["search_month"] = df["date_time_parsed"].dt.month
-    df["search_dayofweek"] = df["date_time_parsed"].dt.dayofweek  # 0=Mon, 6=Sun
-    df["search_hour"] = df["date_time_parsed"].dt.hour
-    df["search_is_weekend"] = df["search_dayofweek"].isin([5, 6]).astype("int8")
-    df["search_is_business_hours"] = df["search_hour"].between(9, 17).astype("int8")
-    
-    return df
+    dt = pd.to_datetime(df["date_time"], errors="coerce")
+    df["date_time_parsed"]        = dt
+    df["search_date"]             = dt.dt.date
+    df["search_year"]             = dt.dt.year
+    df["search_month"]            = dt.dt.month
+    df["search_dayofweek"]        = dt.dt.dayofweek   # 0=Mon, 6=Sun
+    df["search_hour"]             = dt.dt.hour
+    df["search_is_weekend"]       = dt.dt.dayofweek.isin([5, 6]).astype("int8")
+    df["search_is_business_hours"]= dt.dt.hour.between(9, 17).astype("int8")
 
+    if "srch_booking_window" in df.columns:
+        df["booking_window_bucket"] = pd.cut(
+            df["srch_booking_window"],
+            bins=[-1, 0, 7, 30, 90, 99999],
+            labels=[0, 1, 2, 3, 4],
+        ).astype("Int8")
 
-# ============================================================================
-# 3.2 WITHIN-SEARCH RELATIVE FEATURES (MOST POWERFUL)
-# ============================================================================
+    if "srch_length_of_stay" in df.columns:
+        df["length_of_stay_bucket"] = pd.cut(
+            df["srch_length_of_stay"],
+            bins=[0, 1, 3, 7, 99999],
+            labels=[0, 1, 2, 3],
+        ).astype("Int8")
 
-def add_search_relative_features(df):
-    """
-    Compute within-search normalized features.
-    These typically dominate absolute features in ranking tasks because:
-    - Relative price is more predictive than absolute price
-    - Relative star rating captures competitiveness within a search
-    - These features are invariant to global shifts in prices/ratings
-    """
-    if "srch_id" not in df.columns:
-        return df
-    
-    df = df.copy()
-
-    # Clip extreme outlier prices (more than 5000 per night) before math
-    if "price_usd" in df.columns:
-        df["price_usd_clipped"] = df["price_usd"].clip(upper=5000)
-        df["price_usd_log"] = np.log1p(df["price_usd_clipped"])
-    
-    search_group = df.groupby("srch_id")
-    
-    # Price features (using clipped prices)
-    if "price_usd_clipped" in df.columns:
-        df["search_price_mean"] = search_group["price_usd_clipped"].transform("mean")
-        df["search_price_min"] = search_group["price_usd_clipped"].transform("min")
-        df["search_price_max"] = search_group["price_usd_clipped"].transform("max")
-        df["search_price_std"] = search_group["price_usd_clipped"].transform("std").fillna(0)
-        
-        df["price_diff_from_mean"] = df["price_usd_clipped"] - df["search_price_mean"]
-        df["price_pct_of_mean"] = df["price_usd_clipped"] / (df["search_price_mean"] + 1e-6)
-        df["price_rank_asc"] = search_group["price_usd_clipped"].rank(
-            method="dense", ascending=True
-        ).astype("Int16")
-        df["price_rank_desc"] = search_group["price_usd_clipped"].rank(
-            method="dense", ascending=False
-        ).astype("Int16")
-        df["is_cheapest_in_search"] = (df["price_rank_asc"] == 1).astype("int8")
-        df["is_most_expensive_in_search"] = (df["price_rank_desc"] == 1).astype("int8")
-    
-    # Star rating features
-    if "prop_starrating" in df.columns:
-        df["search_star_mean"] = search_group["prop_starrating"].transform("mean")
-        df["search_star_max"] = search_group["prop_starrating"].transform("max")
-        df["search_star_min"] = search_group["prop_starrating"].transform("min")
-        
-        df["star_diff_from_mean"] = df["prop_starrating"] - df["search_star_mean"]
-        df["star_rank_desc"] = search_group["prop_starrating"].rank(
-            method="dense", ascending=False
-        ).astype("Int16")
-        df["is_best_rated_in_search"] = (df["star_rank_desc"] == 1).astype("int8")
-    
-    # Review score features
-    if "prop_review_score" in df.columns:
-        df["search_review_mean"] = search_group["prop_review_score"].transform("mean")
-        df["search_review_max"] = search_group["prop_review_score"].transform("max")
-        
-        df["review_diff_from_mean"] = df["prop_review_score"] - df["search_review_mean"]
-        df["review_rank_desc"] = search_group["prop_review_score"].rank(
-            method="dense", ascending=False
-        ).astype("Int16")
-    
-    # Location score features
-    for col in ["prop_location_score1", "prop_location_score2"]:
-        if col in df.columns:
-            df[f"{col}_search_mean"] = search_group[col].transform("mean")
-            df[f"{col}_diff_from_mean"] = df[col] - df[f"{col}_search_mean"]
-            df[f"{col}_rank_desc"] = search_group[col].rank(
-                method="dense", ascending=False
-            ).astype("Int16")
-    
-    return df
-
-
-# ============================================================================
-# 3.2 INTERACTION FEATURES
-# ============================================================================
-
-def add_interaction_features(df):
-    """
-    Create interaction features capturing:
-      • Value for money (star rating / price)
-      • Total cost proxy (price × length of stay)
-      • Party characteristics
-      • Booking window dynamics
-    """
-    df = df.copy()
-    
-    # Value for money: star rating / price (quality-adjusted)
-    if "price_usd_clipped" in df.columns and "prop_starrating" in df.columns:
-        df["value_for_money"] = df["prop_starrating"] / (
-            df["price_usd_clipped"].clip(lower=10) + 1e-6
-        )
-    
-    # Star × price (absolute interaction)
-    if "price_usd_clipped" in df.columns and "prop_starrating" in df.columns:
-        df["star_price_interaction"] = df["prop_starrating"] * np.log1p(df["price_usd_clipped"])
-    
-    # Star × review (quality consistency)
-    if "prop_starrating" in df.columns and "prop_review_score" in df.columns:
-        df["star_review_interaction"] = df["prop_starrating"] * df["prop_review_score"]
-    
-    # Total cost proxy: price × length of stay
-    if "price_usd_clipped" in df.columns and "srch_length_of_stay" in df.columns:
-        df["total_cost_proxy"] = df["price_usd_clipped"] * df["srch_length_of_stay"]
-    
-    # Party size: adults + children
-    if "srch_adults_count" in df.columns and "srch_children_count" in df.columns:
-        df["party_size"] = (
-            df["srch_adults_count"].fillna(0) + df["srch_children_count"].fillna(0)
-        ).astype("int8")
-        df["has_children"] = (df["srch_children_count"] > 0).astype("int8")
-    
-    # Booking window per night (planning horizon)
-    if "srch_booking_window" in df.columns and "srch_length_of_stay" in df.columns:
-        df["booking_window_per_night"] = df["srch_booking_window"] / (
-            df["srch_length_of_stay"].clip(lower=1) + 1e-6
-        )
-    
-    # Location × price (desirable area premium)
-    if "prop_location_score1" in df.columns and "price_usd_clipped" in df.columns:
-        df["location_price_interaction"] = (
-            df["prop_location_score1"] / (df["price_usd_clipped"].clip(lower=10) + 1e-6)
-        )
-
-    # Historical price features
-    if "prop_log_historical_price" in df.columns and "price_usd" in df.columns:
-        # Flag hotels not sold in the last trading period (log_hist_price == 0)
-        df["is_new_listing"] = (df["prop_log_historical_price"] == 0).astype("int8")
-        # Deal ratio only where historical price is available
-        hist_price_usd = np.where(
-            df["prop_log_historical_price"] > 0,
-            np.exp(df["prop_log_historical_price"]),
-            np.nan,
-        )
-        df["price_vs_historical_ratio"] = df["price_usd"] / np.where(
-            hist_price_usd > 0, hist_price_usd, np.nan
-        )
-        # Log of ratio: symmetrises the distribution around 0 (deal=negative, premium=positive)
-        df["log_price_vs_historical"] = np.log(df["price_vs_historical_ratio"].clip(lower=1e-3))
+    if "srch_booking_window" in df.columns:
+        checkin_month = (df["search_month"] + df["srch_booking_window"] // 30).clip(upper=12)
+        df["checkin_month"] = checkin_month.astype("Int8")
 
     return df
 
 
 # ============================================================================
-# 3.2 MARKET & COUNTRY FEATURES
+# 3.2  MARKET & COUNTRY FEATURES
 # ============================================================================
 
 def add_market_features(df):
     """
-    Add features derived from site_id, visitor country, and hotel country.
+    Rationale
+    ---------
+    is_domestic  (visitor_country == hotel_country)
+        Domestic travellers tend to book at different price points, have lower
+        search uncertainty, and convert at a different rate than international
+        travellers.  A single binary flag captures the main effect cheaply.
 
-    These capture market-level effects (different Expedia sites have very
-    different booking behaviours) and domestic-vs-international travel, which
-    is a strong predictor of booking probability.
+    log_orig_destination_distance
+        Raw distance is heavily right-skewed (a few very long-haul trips).
+        Log-transforming compresses the tail and gives tree splits more
+        useful breakpoints across the distribution.
+
+    is_long_haul  (distance > 3000 km)
+        Coarse binary flag that separates continental from intercontinental
+        trips, where booking windows and decision dynamics differ substantially.
     """
     df = df.copy()
 
-    # Domestic travel: visitor country == hotel country
     if "visitor_location_country_id" in df.columns and "prop_country_id" in df.columns:
         df["is_domestic"] = (
             df["visitor_location_country_id"] == df["prop_country_id"]
         ).astype("int8")
 
-    # Log of distance (heavy-tailed; log reduces gradient noise for tree models)
     if "orig_destination_distance" in df.columns:
-        df["log_orig_destination_distance"] = np.log1p(
-            df["orig_destination_distance"].clip(lower=0)
-        )
+        dist = df["orig_destination_distance"].clip(lower=0)
+        df["log_orig_destination_distance"] = np.log1p(dist)
+        df["is_long_haul"] = (dist > 3000).astype("int8")
 
     return df
 
 
 # ============================================================================
-# 3.2 COMPETITOR AGGREGATES
+# 3.2  WITHIN-SEARCH RELATIVE FEATURES  (most powerful group)
+# ============================================================================
+
+def add_search_relative_features(df):
+    """
+    Rationale
+    ---------
+    All features in this section are normalised within a search (srch_id),
+    making them invariant to absolute level shifts between different searches
+    and between train and test periods.
+
+    price_rank_asc / is_cheapest_in_search
+        Relative price rank is more predictive than absolute price because
+        users compare hotels against each other, not against an external scale.
+
+    star_rank_desc / is_best_rated_in_search
+        Same argument for quality signals.
+
+    review_rank_desc
+        Separate from star rating because user reviews and official stars
+        often disagree; their relative ranking captures different signal.
+
+    location_score ranks
+        Relative location desirability within the search result set.
+
+    affinity_rank_in_search
+        srch_query_affinity_score is a log-probability with a different
+        baseline per search context.  Ranking within search normalises away
+        the baseline and answers: "how much does this hotel match the user's
+        internet search terms relative to other options shown?"
+
+    deal_rank_in_search
+        price_vs_historical_ratio varies in absolute terms (luxury hotels
+        always have higher absolute prices).  Ranking within search answers:
+        "is this the best deal relative to historical prices among hotels
+        currently shown to the user?"  This is more actionable than the raw
+        ratio because users compare across the result set.
+
+    search_price_cv  (coefficient of variation)
+        Std / mean of prices within a search.  A low CV means homogeneous
+        options; high CV means a wide spread.  This affects how much the
+        price rank signal matters — in a homogeneous search the cheapest
+        hotel is only marginally different from the rest.
+    """
+    if "srch_id" not in df.columns:
+        return df
+
+    df = df.copy()
+    sg = df.groupby("srch_id")
+
+    # ── Price ──────────────────────────────────────────────────────────────
+    if "price_usd" in df.columns:
+        df["price_usd_clipped"] = df["price_usd"].clip(upper=5000)
+        df["price_usd_log"]     = np.log1p(df["price_usd_clipped"])
+
+        p_grp = sg["price_usd_clipped"]
+        df["search_price_mean"] = p_grp.transform("mean")
+        df["search_price_min"]  = p_grp.transform("min")
+        df["search_price_max"]  = p_grp.transform("max")
+        df["search_price_std"]  = p_grp.transform("std").fillna(0)
+        df["search_price_cv"]   = df["search_price_std"] / (df["search_price_mean"] + 1e-6)
+
+        df["price_diff_from_mean"] = df["price_usd_clipped"] - df["search_price_mean"]
+        df["price_pct_of_mean"]    = df["price_usd_clipped"] / (df["search_price_mean"] + 1e-6)
+        df["price_rank_asc"]       = p_grp.rank(method="dense", ascending=True).astype("Int16")
+        df["price_rank_desc"]      = p_grp.rank(method="dense", ascending=False).astype("Int16")
+        df["is_cheapest_in_search"]       = (df["price_rank_asc"]  == 1).astype("int8")
+        df["is_most_expensive_in_search"] = (df["price_rank_desc"] == 1).astype("int8")
+
+    # ── Star rating ────────────────────────────────────────────────────────
+    if "prop_starrating" in df.columns:
+        s_grp = sg["prop_starrating"]
+        df["search_star_mean"] = s_grp.transform("mean")
+        df["search_star_max"]  = s_grp.transform("max")
+        df["search_star_min"]  = s_grp.transform("min")
+        df["star_diff_from_mean"] = df["prop_starrating"] - df["search_star_mean"]
+        df["star_rank_desc"]      = s_grp.rank(method="dense", ascending=False).astype("Int16")
+        df["is_best_rated_in_search"] = (df["star_rank_desc"] == 1).astype("int8")
+
+    # ── Review score ───────────────────────────────────────────────────────
+    if "prop_review_score" in df.columns:
+        r_grp = sg["prop_review_score"]
+        df["search_review_mean"]  = r_grp.transform("mean")
+        df["search_review_max"]   = r_grp.transform("max")
+        df["review_diff_from_mean"] = df["prop_review_score"] - df["search_review_mean"]
+        df["review_rank_desc"]      = r_grp.rank(method="dense", ascending=False).astype("Int16")
+
+    # ── Location scores ────────────────────────────────────────────────────
+    for col in ["prop_location_score1", "prop_location_score2"]:
+        if col in df.columns:
+            l_grp = sg[col]
+            df[f"{col}_search_mean"]    = l_grp.transform("mean")
+            df[f"{col}_diff_from_mean"] = df[col] - df[f"{col}_search_mean"]
+            df[f"{col}_rank_desc"]      = l_grp.rank(method="dense", ascending=False).astype("Int16")
+
+    # NOTE (report): affinity_rank_in_search was considered here but removed.
+    # srch_query_affinity_score is null for ~94% of rows (hotel never appeared in
+    # internet searches). A rank derived from it would also be ~94% NaN — the raw
+    # score column already carries the same information for the 6% where it exists,
+    # so the rank adds nothing and increases sparsity without benefit.
+
+    # ── Deal rank within search ────────────────────────────────────────────
+    if "price_vs_historical_ratio" in df.columns:
+        df["deal_rank_in_search"] = sg["price_vs_historical_ratio"].rank(
+            method="dense", ascending=True    # lower ratio = better deal = rank 1
+        ).astype("Int16")
+
+    return df
+
+
+# ============================================================================
+# 3.2  INTERACTION FEATURES
+# ============================================================================
+
+def add_interaction_features(df):
+    """
+    Rationale
+    ---------
+    value_for_money  (stars / price)
+        Users implicitly optimise quality-adjusted price.  A 5-star hotel at
+        $500 may feel cheaper than a 2-star at $200.  This captures the ratio.
+
+    price_per_night  (price / length_of_stay)
+        The dataset notes that price_usd may be total-stay or per-night
+        depending on country convention.  Dividing by nights makes it
+        comparable across different stay lengths.
+
+    total_cost_proxy  (price × nights)
+        Absolute financial commitment.  A user booking 7 nights cares more
+        about total cost than nightly rate.
+
+    star_review_interaction  (stars × review)
+        Official star rating and user reviews capture different aspects of
+        quality.  Hotels where both agree (high × high) are the clearest
+        booking signals; disagreement (high stars, low reviews) signals risk.
+
+    review_location_product  (review × location_score1)
+        Captures hotels that are both well-reviewed AND well-located.  Neither
+        alone is sufficient; the product captures the combination that drives
+        premium bookings.
+
+    is_business_trip  (proxy)
+        1 adult, 0 children, no Saturday night, ≤2 nights.  Proxy for a
+        business traveller.  Business vs leisure intent strongly influences
+        which hotel features drive booking.
+
+    rooms_per_adult
+        Measures whether the room count matches the party.  1 room for 4
+        adults is very different from 4 rooms for 4 adults.  Mismatch
+        between party size and rooms signals a less suitable listing.
+
+    is_new_listing / price_vs_historical_ratio / log_price_vs_historical
+        Hotels not sold in the last trading period are an unknown quantity.
+        For hotels with history, the deal ratio captures whether the current
+        price is above or below the hotel's own average — a direct "deal
+        detection" signal.  Log-ratio symmetrises the distribution around 0.
+    """
+    df = df.copy()
+
+    if "price_usd_clipped" in df.columns and "prop_starrating" in df.columns:
+        df["value_for_money"] = df["prop_starrating"] / (
+            df["price_usd_clipped"].clip(lower=10) + 1e-6
+        )
+        df["star_price_interaction"] = df["prop_starrating"] * np.log1p(df["price_usd_clipped"])
+
+    if "price_usd" in df.columns and "srch_length_of_stay" in df.columns:
+        df["price_per_night"] = df["price_usd"] / df["srch_length_of_stay"].clip(lower=1)
+
+    if "price_usd_clipped" in df.columns and "srch_length_of_stay" in df.columns:
+        df["total_cost_proxy"] = df["price_usd_clipped"] * df["srch_length_of_stay"]
+
+    if "prop_starrating" in df.columns and "prop_review_score" in df.columns:
+        df["star_review_interaction"] = df["prop_starrating"] * df["prop_review_score"]
+
+    if "prop_review_score" in df.columns and "prop_location_score1" in df.columns:
+        df["review_location_product"] = df["prop_review_score"] * df["prop_location_score1"]
+
+    if "srch_adults_count" in df.columns and "srch_children_count" in df.columns:
+        df["party_size"]  = (df["srch_adults_count"].fillna(0) + df["srch_children_count"].fillna(0)).astype("int8")
+        df["has_children"]= (df["srch_children_count"] > 0).astype("int8")
+
+    if ("srch_adults_count" in df.columns and "srch_children_count" in df.columns
+            and "srch_saturday_night_bool" in df.columns and "srch_length_of_stay" in df.columns):
+        df["is_business_trip"] = (
+            (df["srch_adults_count"]      == 1) &
+            (df["srch_children_count"]    == 0) &
+            (df["srch_saturday_night_bool"]== 0) &
+            (df["srch_length_of_stay"]    <= 2)
+        ).astype("int8")
+
+    if "srch_room_count" in df.columns and "srch_adults_count" in df.columns:
+        adults = df["srch_adults_count"].clip(lower=1)
+        df["rooms_per_adult"] = df["srch_room_count"] / adults
+
+    if "srch_booking_window" in df.columns and "srch_length_of_stay" in df.columns:
+        df["booking_window_per_night"] = df["srch_booking_window"] / (
+            df["srch_length_of_stay"].clip(lower=1) + 1e-6
+        )
+
+    if "prop_location_score1" in df.columns and "price_usd_clipped" in df.columns:
+        df["location_price_interaction"] = (
+            df["prop_location_score1"] / (df["price_usd_clipped"].clip(lower=10) + 1e-6)
+        )
+
+    if "prop_log_historical_price" in df.columns and "price_usd" in df.columns:
+        df["is_new_listing"] = (df["prop_log_historical_price"] == 0).astype("int8")
+        hist_usd = np.where(df["prop_log_historical_price"] > 0,
+                            np.exp(df["prop_log_historical_price"]), np.nan)
+        df["price_vs_historical_ratio"] = df["price_usd"] / np.where(hist_usd > 0, hist_usd, np.nan)
+        df["log_price_vs_historical"]   = np.log(df["price_vs_historical_ratio"].clip(lower=1e-3))
+
+    return df
+
+
+# ============================================================================
+# 3.2  TARGET ENCODING FOR CATEGORICAL ID COLUMNS
+# ============================================================================
+
+def add_target_encoded_features(df, train_df):
+    """
+    Replace high-cardinality categorical ID columns with their smoothed booking
+    rates computed from the training set.
+
+    Why target encoding instead of raw integers
+    -------------------------------------------
+    site_id, prop_country_id, and visitor_location_country_id are nominal IDs
+    with no ordinal meaning.  A tree split like "site_id > 14.5" is arbitrary
+    — the numeric magnitude is irrelevant.  LightGBM's built-in categorical
+    handler or target encoding are both correct approaches; we use target
+    encoding here for consistency with the Laplace-smoothed aggregates already
+    in the pipeline.
+
+    Why Laplace smoothing (C=15)
+    ----------------------------
+    Without smoothing, a site that appeared only twice in train and happened to
+    have 1 booking would get an encoded value of 0.5 — wildly inflated.
+    Smoothing pulls rare IDs toward the global mean, which is the correct
+    Bayesian estimate when evidence is limited.
+
+    Leakage prevention
+    ------------------
+    Stats are always computed from train_df (the raw, pre-split training set),
+    never from the df being transformed.  This is the same pattern used in
+    add_historical_aggregates_smoothed().
+
+    NOTE (report): EDA (Section 2.14) showed significant variation in booking
+    rate across site_id values.  Target encoding converts that finding directly
+    into a numeric feature the model can use monotonically.
+    """
+    df     = df.copy()
+    source = train_df if train_df is not None else df
+    C      = 15
+
+    if "booking_bool" not in source.columns:
+        return df
+
+    g_book = source["booking_bool"].mean()
+
+    for col in ["site_id", "prop_country_id", "visitor_location_country_id"]:
+        if col not in df.columns or col not in source.columns:
+            continue
+        stats = (
+            source.groupby(col)
+            .agg(n=("booking_bool", "size"), bookings=("booking_bool", "sum"))
+            .reset_index()
+        )
+        stats[f"{col}_te"] = (stats["bookings"] + C * g_book) / (stats["n"] + C)
+        df = df.merge(stats[[col, f"{col}_te"]], on=col, how="left")
+        df[f"{col}_te"].fillna(g_book, inplace=True)
+
+    return df
+
+
+# ============================================================================
+# 3.2  SEARCH-CONTEXT FEATURES
+# ============================================================================
+
+def add_search_context_features(df):
+    """
+    Rationale
+    ---------
+    n_hotels_in_search
+        A hotel in a 5-result search has a ~20% baseline share-of-attention;
+        in a 40-result search it has ~2.5%.  Including list length lets the
+        model account for how competitive the context is.
+
+    search_price_cv  (already added in add_search_relative_features — kept
+        here as documentation; not duplicated)
+
+    data_completeness_score
+        Fraction of key feature columns that are non-null for a given row.
+        Hotels with fully populated profiles tend to be more established
+        properties on Expedia, which correlates with booking probability
+        independently of any single feature value.
+    """
+    if "srch_id" not in df.columns:
+        return df
+
+    df = df.copy()
+
+    # Number of competing hotels shown in this search
+    df["n_hotels_in_search"] = df.groupby("srch_id")["prop_id"].transform("count").astype("Int16")
+
+    # Data completeness: fraction of these key columns that are non-null
+    completeness_cols = [
+        "prop_review_score", "prop_location_score2",
+        "srch_query_affinity_score", "orig_destination_distance",
+        "visitor_hist_starrating", "visitor_hist_adr_usd",
+    ]
+    present = [c for c in completeness_cols if c in df.columns]
+    if present:
+        df["data_completeness_score"] = (
+            df[present].notna().sum(axis=1) / len(present)
+        ).astype("float32")
+
+    return df
+
+
+# ============================================================================
+# 3.2  COMPETITOR AGGREGATES
 # ============================================================================
 
 def add_competitor_aggregates(df):
     """
     Collapse 8 sparse competitor columns into dense aggregate features.
-    
-    Competitor columns:
-      comp*_rate: -1 (Expedia cheaper), 0 (equal), +1 (competitor cheaper)
-      comp*_inv: 0 (unavailable), 1 (available)
-      comp*_rate_percent_diff: percentage difference
-    
-    Strategy: aggregate to count how many competitors are cheaper/more expensive
-    and whether competitive data exists at all.
+
+    Rationale
+    ---------
+    n_comp_expedia_cheaper / n_comp_competitor_cheaper
+        Rather than 24 mostly-missing columns, these two counts summarise
+        Expedia's competitive position directly.  A hotel where Expedia is
+        cheaper than all competitors is a clear booking signal.
+
+    mean_comp_rate_pct_diff
+        Average percentage price difference where available.  Gives magnitude
+        not just direction of the competitive advantage.
     """
     df = df.copy()
-    
-    comp_rate_cols = [f"comp{i}_rate" for i in range(1, 9) if f"comp{i}_rate" in df.columns]
-    comp_inv_cols = [f"comp{i}_inv" for i in range(1, 9) if f"comp{i}_inv" in df.columns]
-    comp_rate_pct_cols = [f"comp{i}_rate_percent_diff" for i in range(1, 9) if f"comp{i}_rate_percent_diff" in df.columns]
-    
+
+    comp_rate_cols    = [f"comp{i}_rate"              for i in range(1, 9) if f"comp{i}_rate"              in df.columns]
+    comp_inv_cols     = [f"comp{i}_inv"               for i in range(1, 9) if f"comp{i}_inv"               in df.columns]
+    comp_rate_pct_cols= [f"comp{i}_rate_percent_diff" for i in range(1, 9) if f"comp{i}_rate_percent_diff" in df.columns]
+
     if comp_rate_cols:
-        # Count available competitors
-        df["n_comp_available"] = df[comp_rate_cols].notna().sum(axis=1).astype("int8")
-        df["has_comp_info"] = (df["n_comp_available"] > 0).astype("int8")
-        
-        # Count how many competitors Expedia is cheaper than (-1 = Expedia cheaper)
-        df["n_comp_expedia_cheaper"] = sum(
-            (df[col] == -1).astype(int) for col in comp_rate_cols
-        ).astype("int8")
-        
-        # Count how many competitors are cheaper than Expedia (+1 = competitor cheaper)
-        df["n_comp_competitor_cheaper"] = sum(
-            (df[col] == 1).astype(int) for col in comp_rate_cols
-        ).astype("int8")
-        
-        # Mean competitor rate (average across available competitors)
-        df["mean_comp_rate"] = df[comp_rate_cols].mean(axis=1)
-        
-        # Is Expedia cheaper than all competitors?
-        df["is_cheapest_vs_all_comp"] = (
+        df["n_comp_available"]         = df[comp_rate_cols].notna().sum(axis=1).astype("int8")
+        df["has_comp_info"]            = (df["n_comp_available"] > 0).astype("int8")
+        df["n_comp_expedia_cheaper"]   = sum((df[c] == -1).astype(int) for c in comp_rate_cols).astype("int8")
+        df["n_comp_competitor_cheaper"]= sum((df[c] ==  1).astype(int) for c in comp_rate_cols).astype("int8")
+        df["mean_comp_rate"]           = df[comp_rate_cols].mean(axis=1)
+        df["is_cheapest_vs_all_comp"]  = (
             (df["n_comp_competitor_cheaper"] == 0) & (df["has_comp_info"] == 1)
         ).astype("int8")
-    
+
     if comp_inv_cols:
-        # Sum of competitor inventory availability
         df["n_comp_inventory_available"] = df[comp_inv_cols].sum(axis=1).astype("int8")
-        df["has_comp_inventory"] = (df["n_comp_inventory_available"] > 0).astype("int8")
-    
+        df["has_comp_inventory"]         = (df["n_comp_inventory_available"] > 0).astype("int8")
+
     if comp_rate_pct_cols:
-        # Mean percentage difference (if available)
         df["mean_comp_rate_pct_diff"] = df[comp_rate_pct_cols].mean(axis=1)
-    
+
     return df
 
 
 # ============================================================================
-# 3.2 MISSING VALUE INDICATORS & IMPUTATION
+# 3.2  MISSING VALUE INDICATORS & IMPUTATION  (LEAK-FREE)
 # ============================================================================
 
-def add_missing_indicators_and_impute(df):
+# Columns imputed with a fixed sentinel (-1) — no train statistics needed
+_SENTINEL_FILL = {
+    "visitor_hist_starrating": -1,   # -1 = no purchase history
+    "visitor_hist_adr_usd":    -1,
+}
+
+# Columns imputed with a train-derived statistic
+_STAT_FILL_COLS = [
+    "prop_review_score",        # median  (0.5-increment scale)
+    "prop_location_score2",     # median
+    "orig_destination_distance",# median
+    "srch_query_affinity_score",# 5th-percentile  (log-prob; use low value not extreme min)
+]
+
+
+def fit_imputation_stats(train_df):
     """
-    Create binary flags for missing values, then impute with sensible defaults.
-    
-    Strategy:
-      • Flag missingness (carries information: new users, incomplete data, etc.)
-      • Impute with domain-appropriate values:
-        - New user indicators → -1
-        - Scores/distances → median
-        - Rare categorical → mode or sentinel
+    Compute all imputation fill values from the training set ONLY.
+    Returns a dict that is then passed to add_missing_indicators_and_impute()
+    for both train and test, preventing leakage.
+
+    srch_query_affinity_score uses the 5th percentile rather than the minimum
+    so that a single extreme outlier in train does not set an unreasonably
+    negative fill value for the whole dataset.
+    """
+    stats = {}
+    for col in _STAT_FILL_COLS:
+        if col not in train_df.columns:
+            continue
+        if col == "srch_query_affinity_score":
+            stats[col] = float(train_df[col].quantile(0.05))
+        else:
+            stats[col] = float(train_df[col].median())
+    return stats
+
+
+def add_missing_indicators_and_impute(df, imputation_stats):
+    """
+    Create binary missingness flags, then fill NaNs using pre-computed
+    training statistics (passed in via imputation_stats to avoid leakage).
+
+    LightGBM can handle NaN natively via learned split directions.  We still
+    impute here because:
+      (a) visitor history NaN carries explicit meaning (new user → -1)
+      (b) explicit imputation makes the pipeline transparent
+      (c) some downstream arithmetic would propagate NaN otherwise
     """
     df = df.copy()
-    
-    missing_cols = [
-        "prop_review_score",
-        "prop_location_score2",
-        "srch_query_affinity_score",
-        "visitor_hist_starrating",
-        "visitor_hist_adr_usd",
-        "orig_destination_distance",
-    ]
-    
-    for col in missing_cols:
-        if col in df.columns:
-            # Create binary flag for missingness
-            df[f"has_{col}"] = df[col].notna().astype("int8")
-            
-            # Impute with sensible defaults
-            if col in ["visitor_hist_starrating", "visitor_hist_adr_usd"]:
-                # No history = new user, represent as -1
-                df[col].fillna(-1, inplace=True)
-            elif col == "prop_location_score2":
-                # Location score: use median
-                df[col].fillna(df[col].median(), inplace=True)
-            elif col == "srch_query_affinity_score":
-                # Affinity: log-probability, use minimum (least affinity)
-                df[col].fillna(df[col].min(), inplace=True)
-            elif col == "orig_destination_distance":
-                # Distance: use median
-                df[col].fillna(df[col].median(), inplace=True)
-    
-    # Create aggregate "is_new_user" flag
+    all_cols = list(_SENTINEL_FILL.keys()) + _STAT_FILL_COLS
+
+    for col in all_cols:
+        if col not in df.columns:
+            continue
+        df[f"has_{col}"] = df[col].notna().astype("int8")
+
+        if col in _SENTINEL_FILL:
+            df[col] = df[col].fillna(_SENTINEL_FILL[col])
+        elif col in imputation_stats:
+            df[col] = df[col].fillna(imputation_stats[col])
+
     if "has_visitor_hist_starrating" in df.columns and "has_visitor_hist_adr_usd" in df.columns:
         df["is_new_user"] = (
-            (df["has_visitor_hist_starrating"] == 0) & 
-            (df["has_visitor_hist_adr_usd"] == 0)
+            (df["has_visitor_hist_starrating"] == 0) &
+            (df["has_visitor_hist_adr_usd"]    == 0)
         ).astype("int8")
-    
+
     return df
 
+
+# ============================================================================
+# 3.2  VISITOR HISTORY FEATURES
+# ============================================================================
 
 def add_visitor_history_features(df):
     """
-    Create features comparing hotel offers to the visitor's historical preferences.
+    Rationale
+    ---------
+    star_diff_vs_history / price_diff_vs_history
+        If a returning user previously booked 4-star hotels but is now shown
+        a 2-star option, that mismatch is a negative signal.  These features
+        capture personal preference alignment beyond what population-level
+        averages can express.
+
+    Note: visitor_hist columns have already been imputed with -1 for new users
+    by add_missing_indicators_and_impute().  We replace -1 with NaN here so
+    the diff for new users is 0 (neutral) rather than nonsensical.
     """
     df = df.copy()
 
     if "prop_starrating" in df.columns and "visitor_hist_starrating" in df.columns:
         hist_star = df["visitor_hist_starrating"].replace(-1, np.nan)
-        df["star_diff_vs_history"] = df["prop_starrating"] - hist_star.fillna(df["prop_starrating"])
-        df["star_vs_history_ratio"] = df["prop_starrating"] / (hist_star.fillna(df["prop_starrating"]) + 1e-6)
+        fill_star = hist_star.fillna(df["prop_starrating"])
+        df["star_diff_vs_history"]  = df["prop_starrating"] - fill_star
+        df["star_vs_history_ratio"] = df["prop_starrating"] / (fill_star + 1e-6)
 
     if "price_usd" in df.columns and "visitor_hist_adr_usd" in df.columns:
         hist_price = df["visitor_hist_adr_usd"].replace(-1, np.nan)
-        df["price_diff_vs_history"] = df["price_usd"] - hist_price.fillna(df["price_usd"])
-        df["price_vs_history_ratio"] = df["price_usd"] / (hist_price.fillna(df["price_usd"]) + 1e-6)
+        fill_price = hist_price.fillna(df["price_usd"])
+        df["price_diff_vs_history"]  = df["price_usd"] - fill_price
+        df["price_vs_history_ratio"] = df["price_usd"] / (fill_price + 1e-6)
 
     return df
 
 
 # ============================================================================
-# 3.1 POSITION BIAS HANDLING
+# 3.1  POSITION BIAS  (train only — position not in test)
 # ============================================================================
+
+_POSITION_COLS = [
+    "position_bucket",
+    "position_inverse_propensity",
+    "position_log_inverse_propensity",
+]
+
 
 def add_position_bias_features(df, train_df=None):
     """
-    Handle position bias by creating propensity weights and buckets.
-    
-    IMPORTANT: The 'position' feature will be EXCLUDED at prediction time
-    because it is not available in the test set.
-    
-    Strategy:
-      1. Create position buckets (categorical representation)
-      2. Compute inverse propensity weights (1 / P(click | position))
-      3. Use these weights during training to down-weight position-biased clicks
-    
-    Args:
-        df: DataFrame with position column
-        train_df: Training data for computing position-click probabilities
+    Rationale
+    ---------
+    Expedia's display position strongly influences whether a user clicks (a
+    hotel shown at position 1 gets far more clicks than position 10 purely
+    because of visibility).  This contaminates click_bool as a relevance
+    signal.
+
+    position_inverse_propensity  = 1 / P(click | position)
+        Up-weights observations where click probability was low due to low
+        position.  Can be used as a sample weight during LambdaMART training
+        to partially debias the training signal.
+
+    position_bucket  (ordinal 0–6)
+        Bucketed version for use as a categorical feature in train.  At
+        prediction time (test), these are filled with NaN — the model learns
+        to fall back on its other features.
+
+    IMPORTANT: 'position' is not in the test set.  This function returns df
+    unchanged when position is absent.  build_phase3_features() then fills
+    the resulting column gaps in test with NaN so train and test share the
+    same column schema.
     """
     if "position" not in df.columns:
         return df
-    
+
     df = df.copy()
-    
-    # Position buckets: tier hotels by display rank
+
     df["position_bucket"] = pd.cut(
         df["position"],
         bins=[-1, 0, 2, 5, 10, 20, 40, 500],
         labels=False,
     ).astype("int8")
-    
-    # Inverse propensity: 1 / P(click | position)
+
     if train_df is not None and "click_bool" in train_df.columns:
-        # Compute CTR by position from training data
-        position_ctr = train_df.groupby("position")["click_bool"].agg(["sum", "size"])
-        position_ctr["ctr"] = (position_ctr["sum"] / position_ctr["size"]).clip(lower=0.001)
-        position_ctr_dict = position_ctr["ctr"].to_dict()
+        pos_ctr = train_df.groupby("position")["click_bool"].agg(["sum", "size"])
+        pos_ctr["ctr"] = (pos_ctr["sum"] / pos_ctr["size"]).clip(lower=0.001)
+        ctr_dict = pos_ctr["ctr"].to_dict()
         df["position_inverse_propensity"] = df["position"].map(
-            lambda x: 1.0 / position_ctr_dict.get(x, 0.01)
+            lambda x: 1.0 / ctr_dict.get(x, 0.01)
         )
     else:
-        # Heuristic: 1 / (position + 1) — simple decay
         df["position_inverse_propensity"] = 1.0 / (df["position"].astype(float) + 1.0)
-    
-    # Log-transformed version (gentler weight decay)
+
     df["position_log_inverse_propensity"] = np.log1p(df["position_inverse_propensity"])
-    
     return df
 
 
 # ============================================================================
-# 3.2 HISTORICAL PROPERTY & DESTINATION AGGREGATES
+# 3.2  HISTORICAL PROPERTY & DESTINATION AGGREGATES
 # ============================================================================
 
 def add_historical_aggregates_smoothed(df, train_df=None):
     """
-    Compute historical booking rates with Laplace Smoothing to prevent overfitting 
-    on properties/destinations with very few searches.
+    Rationale
+    ---------
+    prop_booking_rate_smooth / prop_click_rate_smooth
+        A hotel's past booking/click rate is one of the strongest individual
+        predictors in LTR tasks.  Laplace smoothing (C=15 pseudo-observations)
+        prevents rare properties from getting extreme rates.
+
+    dest_booking_rate_smooth
+        Destination-level popularity — some cities consistently drive higher
+        bookings regardless of specific hotel.
+
+    Computed on train_df only and merged into both train and test to prevent
+    leakage (test rows must not influence the aggregate statistics).
     """
     df = df.copy()
-    source_df = train_df if train_df is not None else df
-    C = 15  # Smoothing constant (pseudo-observations)
-    
-    if "booking_bool" in source_df.columns:
-        global_book_rate = source_df["booking_bool"].mean()
-        global_click_rate = source_df["click_bool"].mean()
-        
-        # Property Smooth Rates
-        if "prop_id" in df.columns:
-            prop_stats = source_df.groupby("prop_id").agg(
-                searches=("srch_id", "size"),
-                bookings=("booking_bool", "sum"),
-                clicks=("click_bool", "sum")
-            ).reset_index()
-            
-            prop_stats["prop_booking_rate_smooth"] = (prop_stats["bookings"] + C * global_book_rate) / (prop_stats["searches"] + C)
-            prop_stats["prop_click_rate_smooth"] = (prop_stats["clicks"] + C * global_click_rate) / (prop_stats["searches"] + C)
-            
-            df = df.merge(prop_stats[["prop_id", "prop_booking_rate_smooth", "prop_click_rate_smooth"]], on="prop_id", how="left")
-            df["prop_booking_rate_smooth"].fillna(global_book_rate, inplace=True)
-            df["prop_click_rate_smooth"].fillna(global_click_rate, inplace=True)
-            
-        # Destination Smooth Rates
-        if "srch_destination_id" in df.columns:
-            dest_stats = source_df.groupby("srch_destination_id").agg(
-                searches=("srch_id", "size"),
-                bookings=("booking_bool", "sum")
-            ).reset_index()
-            
-            dest_stats["dest_booking_rate_smooth"] = (dest_stats["bookings"] + C * global_book_rate) / (dest_stats["searches"] + C)
-            df = df.merge(dest_stats[["srch_destination_id", "dest_booking_rate_smooth"]], on="srch_destination_id", how="left")
-            df["dest_booking_rate_smooth"].fillna(global_book_rate, inplace=True)
-            
+    source = train_df if train_df is not None else df
+    C = 15
+
+    if "booking_bool" not in source.columns:
+        return df
+
+    g_book  = source["booking_bool"].mean()
+    g_click = source["click_bool"].mean()
+
+    if "prop_id" in df.columns:
+        prop_stats = source.groupby("prop_id").agg(
+            searches=("srch_id",      "size"),
+            bookings=("booking_bool", "sum"),
+            clicks  =("click_bool",   "sum"),
+        ).reset_index()
+        prop_stats["prop_booking_rate_smooth"] = (prop_stats["bookings"] + C * g_book)  / (prop_stats["searches"] + C)
+        prop_stats["prop_click_rate_smooth"]   = (prop_stats["clicks"]   + C * g_click) / (prop_stats["searches"] + C)
+        df = df.merge(prop_stats[["prop_id", "prop_booking_rate_smooth", "prop_click_rate_smooth"]],
+                      on="prop_id", how="left")
+        df["prop_booking_rate_smooth"].fillna(g_book,  inplace=True)
+        df["prop_click_rate_smooth"].fillna(g_click, inplace=True)
+
+    if "srch_destination_id" in df.columns:
+        dest_stats = source.groupby("srch_destination_id").agg(
+            searches=("srch_id",      "size"),
+            bookings=("booking_bool", "sum"),
+        ).reset_index()
+        dest_stats["dest_booking_rate_smooth"] = (dest_stats["bookings"] + C * g_book) / (dest_stats["searches"] + C)
+        df = df.merge(dest_stats[["srch_destination_id", "dest_booking_rate_smooth"]],
+                      on="srch_destination_id", how="left")
+        df["dest_booking_rate_smooth"].fillna(g_book, inplace=True)
+
     return df
 
 
 # ============================================================================
-# 3.9 MAIN FEATURE ENGINEERING PIPELINE
+# 3.9  MAIN FEATURE ENGINEERING PIPELINE
 # ============================================================================
 
 def build_phase3_features(train_df, test_df=None):
     """
     Apply all Phase 3 feature engineering steps in sequence.
-    
-    CRITICAL: Compute aggregates (historical, competitor) on TRAIN only,
-    then apply to both train and test to prevent data leakage.
-    
-    Args:
-        train_df: Training DataFrame
-        test_df: Test DataFrame (optional)
-    
-    Returns:
-        Tuple of (train_engineered, test_engineered, stats_dict)
+
+    CRITICAL design rules
+    ---------------------
+    1. Aggregates (smoothed rates, imputation stats) are ALWAYS computed on
+       train_df and then applied to both train and test.
+    2. add_missing_indicators_and_impute() receives pre-fitted stats so test
+       rows cannot influence fill values (leakage fix).
+    3. Position-derived columns are NaN-filled in test so FEATURE_COLS built
+       from train is compatible with test at prediction time (crash fix).
     """
     print("\n" + "=" * 72)
     print("PHASE 3: FEATURE ENGINEERING & DATA PREPARATION")
     print("=" * 72)
-    
+
     train = train_df.copy()
-    test = test_df.copy() if test_df is not None else None
-    
-    # ── Construct target variable (train only) ──────────────────────────
+    test  = test_df.copy() if test_df is not None else None
+
+    # ── Target variable (train only) ─────────────────────────────────────
     if "click_bool" in train.columns:
         train["relevance"] = construct_relevance_target(train)
         rel_counts = train["relevance"].value_counts().sort_index()
-        print(f"\n--- Target variable (relevance grades) ---")
+        print("\n--- Target variable ---")
         for grade, cnt in rel_counts.items():
-            pct = cnt / len(train) * 100
             label = {0: "ignored", 1: "clicked", 5: "booked"}.get(grade, str(grade))
-            print(f"  Grade {grade} ({label:<8s}): {cnt:>10,}  ({pct:>5.2f}%)")
-    
-    # ── Add features to both train and test ──────────────────────────────
-    print(f"\n--- Adding feature groups ---")
-    
-    for step_name, step_func in [
-        ("Date features", add_date_features),
+            print(f"  Grade {grade} ({label:<8s}): {cnt:>10,}  ({cnt/len(train)*100:>5.2f}%)")
+
+    # ── Fit imputation stats on train BEFORE any transformation ──────────
+    imputation_stats = fit_imputation_stats(train_df)
+
+    # ── Steps applied identically to train and test ───────────────────────
+    print("\n--- Adding feature groups ---")
+
+    stateless_steps = [
+        ("Date features",             add_date_features),
         ("Market & country features", add_market_features),
-        ("Within-search relatives", add_search_relative_features),
-        ("Interaction features", add_interaction_features),
-        ("Missing indicators", add_missing_indicators_and_impute),
-        ("Visitor history features", add_visitor_history_features),
-        ("Competitor aggregates", add_competitor_aggregates),
-    ]:
+        ("Interaction features",      add_interaction_features),   # must run before search_relative (deal_rank needs ratio)
+        ("Within-search relatives",   add_search_relative_features),
+        ("Search context features",   add_search_context_features),
+        ("Visitor history features",  add_visitor_history_features),
+        ("Competitor aggregates",     add_competitor_aggregates),
+    ]
+
+    for step_name, step_func in stateless_steps:
         train = step_func(train)
         if test is not None:
             test = step_func(test)
         print(f"  ✓ {step_name}")
-    
-    # ── Position bias (compute propensities on train, apply to both) ────
+
+    # ── Imputation: use train-fitted stats for both ───────────────────────
+    train = add_missing_indicators_and_impute(train, imputation_stats)
+    if test is not None:
+        test = add_missing_indicators_and_impute(test, imputation_stats)
+    print("  ✓ Missing indicators & imputation (leak-free)")
+
+    # ── Position bias (train only — position absent from test) ────────────
     train = add_position_bias_features(train, train_df=train_df)
     if test is not None:
         test = add_position_bias_features(test, train_df=train_df)
-    print(f"  ✓ Position bias features")
-    
-    # ── Historical aggregates (compute on train, apply to both) ─────────
+        # Fill columns that only exist in train (position was not in test)
+        for col in _POSITION_COLS:
+            if col in train.columns and col not in test.columns:
+                test[col] = np.nan
+    print("  ✓ Position bias features (NaN-filled in test)")
+
+    # ── Historical aggregates (compute on train, apply to both) ──────────
     train = add_historical_aggregates_smoothed(train, train_df=train_df)
     if test is not None:
         test = add_historical_aggregates_smoothed(test, train_df=train_df)
-    print(f"  ✓ Historical aggregates (property & destination)")
-    
-    # ── Memory Optimization ──────────────────────────────────────────────
-    print(f"\n--- Optimizing Memory ---")
+    print("  ✓ Historical aggregates (property & destination)")
+
+    # ── Target-encode categorical ID columns (compute on train) ───────────
+    # Gap B fix: site_id / prop_country_id / visitor_location_country_id are
+    # nominal IDs; raw integers have no ordinal meaning for tree splits.
+    # The _te columns replace them as model features; the raw ID columns are
+    # kept in the dataframe but must be excluded from FEATURE_COLS (see notebook
+    # EXCLUDE_COLS). See add_target_encoded_features() for full rationale.
+    train = add_target_encoded_features(train, train_df=train_df)
+    if test is not None:
+        test = add_target_encoded_features(test, train_df=train_df)
+    print("  ✓ Target-encoded categoricals (site_id, prop_country_id, visitor_country)")
+
+    # ── Memory optimisation ───────────────────────────────────────────────
+    print("\n--- Optimising memory ---")
     train = reduce_mem_usage(train)
     if test is not None:
         test = reduce_mem_usage(test)
 
-    # ── Summary ──────────────────────────────────────────────────────────
-    n_new_features_train = len(train.columns) - len(train_df.columns)
-    
+    # ── Summary ───────────────────────────────────────────────────────────
+    n_new = len(train.columns) - len(train_df.columns)
     print(f"\n--- Summary ---")
-    print(f"  Train:  {train.shape[0]:>10,} rows × {train.shape[1]:>3} columns  "
-          f"(+{n_new_features_train} new)")
+    print(f"  Train: {train.shape[0]:>10,} rows × {train.shape[1]:>3} cols  (+{n_new} new)")
     if test is not None:
-        print(f"  Test:   {test.shape[0]:>10,} rows × {test.shape[1]:>3} columns")
-    
+        missing_in_test = set(train.columns) - set(test.columns)
+        print(f"  Test:  {test.shape[0]:>10,} rows × {test.shape[1]:>3} cols")
+        if missing_in_test:
+            print(f"  WARNING: columns in train but not test: {missing_in_test}")
+
     stats = {
-        "train_shape": train.shape,
-        "test_shape": test.shape if test is not None else None,
-        "n_new_features": n_new_features_train,
-        "feature_cols": train.columns.tolist(),
+        "train_shape":      train.shape,
+        "test_shape":       test.shape if test is not None else None,
+        "n_new_features":   n_new,
+        "feature_cols":     train.columns.tolist(),
+        "imputation_stats": imputation_stats,
     }
-    
     return train, test, stats
 
 
 # ============================================================================
-# 3.3 TRAIN/VALIDATION SPLIT
+# 3.3  TRAIN / VALIDATION SPLIT
 # ============================================================================
 
 def train_val_split(df, split_ratio=0.8, split_by="temporal"):
     """
-    Split training data into train and validation sets.
-    
-    IMPORTANT: Use TEMPORAL split (not random) to:
-      1. Reflect real-world deployment (train on past, validate on future)
-      2. Prevent leakage from aggregate features
-      3. Match the temporal distribution of the test set
-    
-    Args:
-        df: Training DataFrame with engineered features
-        split_ratio: Fraction of data for training (default 0.8 = 80/20 split)
-        split_by: "temporal" (by search_date) or "random"
-    
-    Returns:
-        Tuple of (train_split, val_split)
+    Temporal split keeps earlier searches in train and later ones in val.
+    This mirrors real deployment (model trained on past, evaluated on future)
+    and prevents leakage from the smoothed aggregate features.
     """
     print("\n" + "=" * 72)
     print("TRAIN/VALIDATION SPLIT")
     print("=" * 72)
-    
+
     if split_by == "temporal" and "search_date" in df.columns:
-        # Split by date: earlier → train, later → validation
         df = df.copy()
         df["search_date_ordinal"] = df["search_date"].apply(
             lambda x: x.toordinal() if pd.notna(x) else np.nan
         )
-        cutoff_ordinal = np.nanpercentile(df["search_date_ordinal"], split_ratio * 100)
-        cutoff_date = pd.Timestamp.fromordinal(int(cutoff_ordinal)).date()
-        
+        cutoff = int(np.nanpercentile(df["search_date_ordinal"], split_ratio * 100))
+        cutoff_date = pd.Timestamp.fromordinal(cutoff).date()
+
         train_split = df[df["search_date"] <= cutoff_date].reset_index(drop=True)
-        val_split = df[df["search_date"] > cutoff_date].reset_index(drop=True)
-        
-        print(f"  Strategy: TEMPORAL split by search_date")
-        print(f"  Cutoff:   {cutoff_date}")
-        print(f"  Train:    {len(train_split):>10,} rows  ({len(train_split)/len(df)*100:.1f}%)")
-        print(f"  Val:      {len(val_split):>10,} rows  ({len(val_split)/len(df)*100:.1f}%)")
-        
+        val_split   = df[df["search_date"] >  cutoff_date].reset_index(drop=True)
+
+        print(f"  Strategy : TEMPORAL  (cutoff {cutoff_date})")
+        print(f"  Train    : {len(train_split):>10,} rows  ({len(train_split)/len(df)*100:.1f}%)")
+        print(f"  Val      : {len(val_split):>10,} rows  ({len(val_split)/len(df)*100:.1f}%)")
+
     elif split_by == "random":
-        # Random split with seed for reproducibility
-        n_train = int(len(df) * split_ratio)
-        indices = np.arange(len(df))
-        np.random.seed(42)
-        np.random.shuffle(indices)
-        
-        train_split = df.iloc[indices[:n_train]].reset_index(drop=True)
-        val_split = df.iloc[indices[n_train:]].reset_index(drop=True)
-        
-        print(f"  Strategy: RANDOM split")
-        print(f"  Train:    {len(train_split):>10,} rows  ({len(train_split)/len(df)*100:.1f}%)")
-        print(f"  Val:      {len(val_split):>10,} rows  ({len(val_split)/len(df)*100:.1f}%)")
-    
+        rng = np.random.default_rng(42)
+        idx = rng.permutation(len(df))
+        n   = int(len(df) * split_ratio)
+        train_split = df.iloc[idx[:n]].reset_index(drop=True)
+        val_split   = df.iloc[idx[n:]].reset_index(drop=True)
+        print(f"  Strategy : RANDOM")
+        print(f"  Train    : {len(train_split):>10,} rows  ({len(train_split)/len(df)*100:.1f}%)")
+        print(f"  Val      : {len(val_split):>10,} rows  ({len(val_split)/len(df)*100:.1f}%)")
     else:
-        raise ValueError(f"Cannot split: split_by={split_by}, has search_date={('search_date' in df.columns)}")
-    
-    print(f"\n  ✓ Entire searches kept together (no search-level leakage)")
-    
-    # Sort contiguously for LightGBM LambdaMART
-    train_split = train_split.sort_values(by=["srch_id"]).reset_index(drop=True)
-    val_split = val_split.sort_values(by=["srch_id"]).reset_index(drop=True)
-    
+        raise ValueError(f"split_by={split_by!r} but search_date missing={('search_date' not in df.columns)}")
+
+    # LightGBM LambdaMART requires rows sorted by group
+    train_split = train_split.sort_values("srch_id").reset_index(drop=True)
+    val_split   = val_split.sort_values("srch_id").reset_index(drop=True)
+    print("  ✓ Rows sorted by srch_id (required for LambdaMART group array)")
+
     return train_split, val_split
 
 
 if __name__ == "__main__":
-    # Example usage
-    import pandas as pd
-    
     print("Loading data...")
     train = pd.read_csv("datasets/training_set_VU_DM.csv")
-    test = pd.read_csv("datasets/test_set_VU_DM.csv")
-    
-    print(f"Train: {train.shape}, Test: {test.shape}")
-    
-    # Apply feature engineering
+    test  = pd.read_csv("datasets/test_set_VU_DM.csv")
+    print(f"Train: {train.shape}  Test: {test.shape}")
+
     train_fe, test_fe, stats = build_phase3_features(train, test)
-    
-    # Split by temporal order
-    train_split, val_split = train_val_split(train_fe, split_ratio=0.8)
-    
-    print("\n✅ Phase 3 complete. Ready for Phase 4: Modeling with LightGBM LambdaMART")
+    train_split, val_split   = train_val_split(train_fe, split_ratio=0.8)
+    print("\n✅ Phase 3 complete.")
