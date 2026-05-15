@@ -105,7 +105,7 @@ def reduce_mem_usage(df):
     """Downcast numeric columns to save memory."""
     for col in df.columns:
         col_type = df[col].dtype
-        if col_type == object or pd.api.types.is_categorical_dtype(col_type):
+        if col_type == object or isinstance(col_type, pd.CategoricalDtype):
             continue
         if "float" in str(col_type):
             df[col] = pd.to_numeric(df[col], downcast="float")
@@ -190,7 +190,9 @@ def add_date_features(df):
         ).astype("Int8")
 
     if "srch_booking_window" in df.columns:
-        checkin_month = (df["search_month"] + df["srch_booking_window"] // 30).clip(upper=12)
+        # TIP 4: Correct checkin_month calculation with modulo arithmetic
+        # Shift to 0-indexed, apply modulo 12 to wrap correctly, shift back
+        checkin_month = (df["search_month"] - 1 + df["srch_booking_window"] // 30) % 12 + 1
         df["checkin_month"] = checkin_month.astype("Int8")
 
     return df
@@ -400,7 +402,8 @@ def add_interaction_features(df):
         df["star_price_interaction"] = df["prop_starrating"] * np.log1p(df["price_usd_clipped"])
 
     if "price_usd" in df.columns and "srch_length_of_stay" in df.columns:
-        df["price_per_night"] = df["price_usd"] / df["srch_length_of_stay"].clip(lower=1)
+        # TIP 7: Clip price_per_night numerator consistently with price_usd_clipped
+        df["price_per_night"] = df["price_usd"].clip(upper=5000) / df["srch_length_of_stay"].clip(lower=1)
 
     if "price_usd_clipped" in df.columns and "srch_length_of_stay" in df.columns:
         df["total_cost_proxy"] = df["price_usd_clipped"] * df["srch_length_of_stay"]
@@ -602,10 +605,10 @@ def add_competitor_aggregates(df):
 # ============================================================================
 
 # Columns imputed with a fixed sentinel (-1) — no train statistics needed
-_SENTINEL_FILL = {
-    "visitor_hist_starrating": -1,   # -1 = no purchase history
-    "visitor_hist_adr_usd":    -1,
-}
+# TIP 3: visitor_hist columns removed from sentinel fill.
+# LightGBM handles NaN natively by learning best branch direction.
+# has_{col} flags already capture missingness.
+_SENTINEL_FILL = {}
 
 # Columns imputed with a train-derived statistic
 _STAT_FILL_COLS = [
@@ -637,36 +640,55 @@ def fit_imputation_stats(train_df):
     return stats
 
 
-def add_missing_indicators_and_impute(df, imputation_stats):
+def add_missing_indicators_and_impute(df, imputation_stats=None):
     """
-    Create binary missingness flags, then fill NaNs using pre-computed
-    training statistics (passed in via imputation_stats to avoid leakage).
-
-    LightGBM can handle NaN natively via learned split directions.  We still
-    impute here because:
-      (a) visitor history NaN carries explicit meaning (new user → -1)
-      (b) explicit imputation makes the pipeline transparent
-      (c) some downstream arithmetic would propagate NaN otherwise
+    Create binary flags for missing values, then impute with sensible defaults.
+    Uses pre-calculated imputation_stats to prevent data leakage into the test set!
     """
     df = df.copy()
-    all_cols = list(_SENTINEL_FILL.keys()) + _STAT_FILL_COLS
-
-    for col in all_cols:
-        if col not in df.columns:
-            continue
-        df[f"has_{col}"] = df[col].notna().astype("int8")
-
-        if col in _SENTINEL_FILL:
-            df[col] = df[col].fillna(_SENTINEL_FILL[col])
-        elif col in imputation_stats:
-            df[col] = df[col].fillna(imputation_stats[col])
-
+    
+    missing_cols = [
+        "prop_review_score",
+        "prop_location_score2",
+        "srch_query_affinity_score",
+        "visitor_hist_starrating",
+        "visitor_hist_adr_usd",
+        "orig_destination_distance",
+    ]
+    
+    for col in missing_cols:
+        if col in df.columns:
+            # 1. Create binary flag for missingness
+            df[f"has_{col}"] = df[col].notna().astype("int8")
+            
+            # 2. Impute with sensible defaults
+            # TIP 3: Skip visitor_hist columns — leave as NaN for LightGBM
+            if col in ("visitor_hist_starrating", "visitor_hist_adr_usd"):
+                pass  # Leave as NaN; has_{col} flag captures missingness
+                
+            elif col == "prop_review_score":
+                fill_val = imputation_stats[col] if imputation_stats else df[col].median()
+                df[col].fillna(fill_val, inplace=True)
+                
+            elif col == "prop_location_score2":
+                fill_val = imputation_stats[col] if imputation_stats else df[col].median()
+                df[col].fillna(fill_val, inplace=True)
+                
+            elif col == "srch_query_affinity_score":
+                fill_val = imputation_stats[col] if imputation_stats else df[col].min()
+                df[col].fillna(fill_val, inplace=True)
+                
+            elif col == "orig_destination_distance":
+                fill_val = imputation_stats[col] if imputation_stats else df[col].median()
+                df[col].fillna(fill_val, inplace=True)
+    
+    # Create aggregate "is_new_user" flag
     if "has_visitor_hist_starrating" in df.columns and "has_visitor_hist_adr_usd" in df.columns:
         df["is_new_user"] = (
-            (df["has_visitor_hist_starrating"] == 0) &
-            (df["has_visitor_hist_adr_usd"]    == 0)
+            (df["has_visitor_hist_starrating"] == 0) & 
+            (df["has_visitor_hist_adr_usd"] == 0)
         ).astype("int8")
-
+    
     return df
 
 
@@ -676,34 +698,24 @@ def add_missing_indicators_and_impute(df, imputation_stats):
 
 def add_visitor_history_features(df):
     """
-    Rationale
-    ---------
-    star_diff_vs_history / price_diff_vs_history
-        If a returning user previously booked 4-star hotels but is now shown
-        a 2-star option, that mismatch is a negative signal.  These features
-        capture personal preference alignment beyond what population-level
-        averages can express.
-
-    Note: visitor_hist columns have already been imputed with -1 for new users
-    by add_missing_indicators_and_impute().  We replace -1 with NaN here so
-    the diff for new users is 0 (neutral) rather than nonsensical.
+    Create features comparing hotel offers to the visitor's historical preferences.
+    Missing histories are left as NaN so LightGBM can branch them separately 
+    from 'perfect match' (0 diff) users.
     """
     df = df.copy()
 
     if "prop_starrating" in df.columns and "visitor_hist_starrating" in df.columns:
-        hist_star = df["visitor_hist_starrating"].replace(-1, np.nan)
-        fill_star = hist_star.fillna(df["prop_starrating"])
-        df["star_diff_vs_history"]  = df["prop_starrating"] - fill_star
-        df["star_vs_history_ratio"] = df["prop_starrating"] / (fill_star + 1e-6)
+        df["star_diff_vs_history"] = df["prop_starrating"] - df["visitor_hist_starrating"]
+        # TIP 8: Use NaN directly for ratios; let LightGBM handle it
+        # replace(0, np.nan) treats zero history same as missing
+        df["star_vs_history_ratio"] = df["prop_starrating"] / df["visitor_hist_starrating"].replace(0, np.nan)
 
     if "price_usd" in df.columns and "visitor_hist_adr_usd" in df.columns:
-        hist_price = df["visitor_hist_adr_usd"].replace(-1, np.nan)
-        fill_price = hist_price.fillna(df["price_usd"])
-        df["price_diff_vs_history"]  = df["price_usd"] - fill_price
-        df["price_vs_history_ratio"] = df["price_usd"] / (fill_price + 1e-6)
+        df["price_diff_vs_history"] = df["price_usd"] - df["visitor_hist_adr_usd"]
+        # TIP 8: Use NaN directly for ratios; let LightGBM handle it
+        df["price_vs_history_ratio"] = df["price_usd"] / df["visitor_hist_adr_usd"].replace(0, np.nan)
 
     return df
-
 
 # ============================================================================
 # 3.1  POSITION BIAS  (train only — position not in test)
