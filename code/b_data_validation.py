@@ -188,7 +188,7 @@ def data_validation(train, test, savefig):
                 print(f"  ✅  [{label}] prop_review_score: all values in 0.5 increments")
     
     print("\n--- 1b.4  Price columns (should be > 0) ---")
-    for col in ["price_usd", "gross_booking_usd"]:
+    for col in ["price_usd", "gross_booking_usd", "gross_bookings_usd"]:
         for df, label in [(train, "train"), (test, "test")]:
             if col in df.columns:
                 series = df[col].dropna()
@@ -352,14 +352,17 @@ def data_validation(train, test, savefig):
         else:
             print(f"  ✅  All searches have at most 1 booking")
     
-    # Check 3: gross_booking_usd should only exist where booking_bool == 1
-    if "gross_booking_usd" in train.columns and "booking_bool" in train.columns:
-        gross_no_book = train.loc[train["booking_bool"] == 0, "gross_booking_usd"].notna().sum()
+    # Check 3: gross booking value should only exist where booking_bool == 1.
+    # The assignment text uses gross_booking_usd, while the provided CSV uses
+    # gross_bookings_usd; support both spellings.
+    gross_col = next((c for c in ["gross_booking_usd", "gross_bookings_usd"] if c in train.columns), None)
+    if gross_col is not None and "booking_bool" in train.columns:
+        gross_no_book = train.loc[train["booking_bool"] == 0, gross_col].notna().sum()
         if gross_no_book > 0:
-            print(f"  ⚠  {gross_no_book:,} non-booked rows have gross_booking_usd value")
-        book_no_gross = train.loc[train["booking_bool"] == 1, "gross_booking_usd"].isna().sum()
+            print(f"  ⚠  {gross_no_book:,} non-booked rows have {gross_col} value")
+        book_no_gross = train.loc[train["booking_bool"] == 1, gross_col].isna().sum()
         if book_no_gross > 0:
-            print(f"  ⚠  {book_no_gross:,} booked rows have NO gross_booking_usd")
+            print(f"  ⚠  {book_no_gross:,} booked rows have NO {gross_col}")
     
     # Check 4: duplicate (srch_id, prop_id) — each hotel should appear once per search
     for df, label in [(train, "train"), (test, "test")]:

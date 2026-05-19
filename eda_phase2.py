@@ -503,9 +503,12 @@ if existing_comp_cols:
     train["n_comp_available"] = train[existing_comp_cols].notna().sum(axis=1)
 
     # Aggregate: how many competitors is Expedia cheaper than?
-    train["n_comp_cheaper"] = 0
+    # Data dictionary: +1 = Expedia lower price, 0 = same, -1 = Expedia higher price.
+    train["n_comp_expedia_cheaper"] = 0
+    train["n_comp_expedia_more_expensive"] = 0
     for col in existing_comp_cols:
-        train["n_comp_cheaper"] += (train[col] == -1).astype(int)  # -1 = Expedia cheaper
+        train["n_comp_expedia_cheaper"] += (train[col] == 1).astype(int)
+        train["n_comp_expedia_more_expensive"] += (train[col] == -1).astype(int)
 
     fig, axes = plt.subplots(1, 2, figsize=(13, 5))
 
@@ -518,27 +521,28 @@ if existing_comp_cols:
     axes[0].set_ylabel("Proportion")
     axes[0].legend()
 
-    # 9b: n_comp_cheaper vs booking rate
-    book_by_cheaper = train.groupby("n_comp_cheaper")["booking_bool"].mean()
+    # 9b: n_comp_expedia_cheaper vs booking rate
+    book_by_cheaper = train.groupby("n_comp_expedia_cheaper")["booking_bool"].mean()
     book_by_cheaper.plot.bar(ax=axes[1], color="#C44E52", edgecolor="white")
     axes[1].set_title("Booking rate by # competitors Expedia is cheaper than")
     axes[1].set_ylabel("Booking rate")
-    axes[1].set_xlabel("n_comp_cheaper")
+    axes[1].set_xlabel("n_comp_expedia_cheaper")
     axes[1].tick_params(axis="x", rotation=0)
 
     plt.tight_layout()
     savefig("08_competitor_analysis")
 
     print(f"  Booking rate when Expedia cheaper than 0 competitors: "
-          f"{train.loc[train.n_comp_cheaper==0, 'booking_bool'].mean():.4f}")
-    max_comp = train.n_comp_cheaper.max()
+          f"{train.loc[train.n_comp_expedia_cheaper==0, 'booking_bool'].mean():.4f}")
+    max_comp = train.n_comp_expedia_cheaper.max()
     print(f"  Booking rate when Expedia cheaper than {max_comp} competitors: "
-          f"{train.loc[train.n_comp_cheaper==max_comp, 'booking_bool'].mean():.4f}")
+          f"{train.loc[train.n_comp_expedia_cheaper==max_comp, 'booking_bool'].mean():.4f}")
 
 print("""
 TAKEAWAY:
   • Individual competitor columns are too sparse to use directly.
-  • Aggregate them: n_comp_available, n_comp_cheaper,
+  • Aggregate them: n_comp_available, n_comp_expedia_cheaper,
+    n_comp_expedia_more_expensive,
     n_comp_with_inventory, mean_rate_percent_diff (across available
     competitors).
   • 'Has any competitor info at all' is itself a useful binary feature.
@@ -899,7 +903,8 @@ print("""
 │ 4. Relative star/review important     │ Engineer: star_diff_from_mean  │
 │                                       │ review_diff_from_mean          │
 │                                       │                                │
-│ 5. Competitor cols very sparse        │ Aggregate: n_comp_cheaper,     │
+│ 5. Competitor cols very sparse        │ Aggregate: competitor price    │
+│                                       │ position counts,               │
 │                                       │ n_comp_available, has_comp_any │
 │                                       │                                │
 │ 6. Location scores predictive         │ Keep as-is + relative version  │
@@ -927,7 +932,8 @@ print("""
 ###############################################################################
 temp_cols = [
     "relevance", "price_diff_from_mean", "star_diff_from_mean",
-    "n_comp_available", "n_comp_cheaper", "is_family",
+    "n_comp_available", "n_comp_expedia_cheaper",
+    "n_comp_expedia_more_expensive", "is_family",
     "is_business_proxy", "star_diff_vs_history",
     "date_time_parsed", "search_month", "search_dayofweek", "search_hour",
 ]

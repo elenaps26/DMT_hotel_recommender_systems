@@ -1,5 +1,8 @@
-# Data files (often too large)
-datasets/*.csv
+# CSV data/submission files
+*.csv
+
+# Claude generated worktrees
+.claude/worktrees/
 
 # Python cache
 __pycache__/
